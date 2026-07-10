@@ -96,6 +96,20 @@ def init_db():
         )
     ''')
 
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS activity_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            merchant_id INTEGER NOT NULL REFERENCES merchants(id) ON DELETE RESTRICT,
+            timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
+            action_type TEXT NOT NULL,
+            customer_id INTEGER REFERENCES shop_customer(id) ON DELETE SET NULL,
+            amount_paise INTEGER,
+            channel TEXT CHECK(channel IN ('Dashboard', 'WhatsApp', 'Voice', 'Manual')),
+            notes TEXT,
+            created_by TEXT
+        )
+    ''')
+
     conn.commit()
     conn.close()
 
@@ -170,3 +184,31 @@ def get_shop_customer_by_phone(shop_id: int, phone: str):
     ''', (shop_id, phone)).fetchone()
     conn.close()
     return row
+
+def log_activity(merchant_id: int, action_type: str, customer_id: int = None, amount_paise: int = None, channel: str = None, notes: str = None, created_by: str = None):
+    """
+    Logs an activity into the activity_logs table.
+    """
+    conn = get_db()
+    conn.execute('''
+        INSERT INTO activity_logs (merchant_id, action_type, customer_id, amount_paise, channel, notes, created_by)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+    ''', (merchant_id, action_type, customer_id, amount_paise, channel, notes, created_by))
+    conn.commit()
+    conn.close()
+
+def get_activity_logs(merchant_id: int, limit: int = 100):
+    """
+    Retrieves activity logs for a merchant, joining with shop_customer for customer names.
+    """
+    conn = get_db()
+    rows = conn.execute('''
+        SELECT a.*, sc.name as customer_name
+        FROM activity_logs a
+        LEFT JOIN shop_customer sc ON a.customer_id = sc.id
+        WHERE a.merchant_id = ?
+        ORDER BY a.timestamp DESC
+        LIMIT ?
+    ''', (merchant_id, limit)).fetchall()
+    conn.close()
+    return rows

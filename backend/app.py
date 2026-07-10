@@ -28,6 +28,9 @@ def startup():
 
 # ─── API: customers ──────────────────────────────────────────────────────────
 
+class ActivityIn(BaseModel):
+    notes: str
+
 class CustomerIn(BaseModel):
     name: str
     phone: str
@@ -51,17 +54,27 @@ def add_customer(data: CustomerIn):
 
     conn = db.get_db()
     try:
+        customer_id = db.get_or_create_customer(phone)
+        conn.execute("INSERT OR IGNORE INTO merchants (id, name, email, password_hash) VALUES (1, 'Jitender', 'j@b.com', 'hash')")
+        conn.execute("INSERT OR IGNORE INTO shops (id, merchant_id, name) VALUES (1, 1, 'Jitender and Brothers')")
+        
         conn.execute(
-            "INSERT INTO customers (name, phone, channel, credit_limit_paise, opening_balance_paise) VALUES (?,?,?,?,?)",
-            (name, phone, channel, credit_limit_paise, opening_balance_paise)
+            "INSERT INTO shop_customer (shop_id, customer_id, name, channel, credit_limit_paise, opening_balance_paise) VALUES (?,?,?,?,?,?)",
+            (1, customer_id, name, channel, credit_limit_paise, opening_balance_paise)
         )
         conn.commit()
-        customer_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
-        return {"id": customer_id, "name": name, "phone": phone}
+        shop_customer_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        
+        try:
+            db.log_activity(merchant_id=1, action_type="Customer Added", channel="Dashboard", notes=f"Added customer {name}")
+        except Exception:
+            pass
+            
+        return {"id": shop_customer_id, "name": name, "phone": phone}
     except Exception as e:
         conn.rollback()
-        if "UNIQUE constraint failed: customers.phone" in str(e):
-            return JSONResponse({"error": "Phone number already registered"}, status_code=409)
+        if "UNIQUE constraint failed" in str(e):
+            return JSONResponse({"error": "Customer already registered in shop"}, status_code=409)
         return JSONResponse({"error": str(e)}, status_code=500)
     finally:
         conn.close()
@@ -70,7 +83,7 @@ def add_customer(data: CustomerIn):
 def list_customers():
     conn = db.get_db()
     rows = conn.execute(
-        "SELECT id, name, phone, channel, credit_limit_paise FROM customers ORDER BY name"
+        "SELECT sc.id, sc.name, c.phone, sc.channel, sc.credit_limit_paise FROM shop_customer sc JOIN customers c ON sc.customer_id = c.id WHERE sc.shop_id = 1 ORDER BY sc.name"
     ).fetchall()
     conn.close()
     result = []
@@ -97,58 +110,10 @@ async def webhook(
     from twilio.twiml.messaging_response import MessagingResponse
     incoming = Body.strip()
     resp = MessagingResponse()
+    conn = db.get_db()
 
-    parts = incoming.split()
-    name, amount = None, None
-    if len(parts) == 2:
-        try:
-            name = parts[0].capitalize()
-            amount = float(parts[1])
-        except ValueError:
-            name, amount = None, None
-
-    if name and amount:
-        conn = db.get_db()
-        customer = conn.execute(
-            "SELECT * FROM customers WHERE name = ?", (name,)
-        ).fetchone()
-
-        if not customer:
-            resp.message(f"Customer '{name}' not found. Add them via the dashboard first.")
-            conn.close()
-            return HTMLResponse(str(resp), media_type="text/xml")
-
-        amount_paise = round(amount * 100)
-        conn.execute(
-            "INSERT INTO transactions (customer_id, amount_paise, type) VALUES (?,?,?)",
-            (customer["id"], amount_paise, "credit")
-        )
-        conn.commit()
-
-        balance_paise = db.get_balance(customer["id"])
-        balance_rs = balance_paise / 100
-        limit_rs   = customer["credit_limit_paise"] / 100
-
-        reply = f"Logged: {name} owes Rs.{amount:.0f} more. Total: Rs.{balance_rs:.0f}"
-
-        if customer["phone"]:
-            if balance_paise > customer["credit_limit_paise"]:
-                reply += f"\n⚠️ {name} has crossed the limit of Rs.{limit_rs:.0f}!"
-                messaging.send_message(
-                    customer["phone"], customer["channel"],
-                    messaging.msg_limit_exceeded(name, amount, balance_rs, limit_rs)
-                )
-            else:
-                messaging.send_message(
-                    customer["phone"], customer["channel"],
-                    messaging.msg_credit(name, amount, balance_rs)
-                )
-        conn.close()
-        resp.message(reply)
-
-    elif incoming.lower() == "summary":
-        conn = db.get_db()
-        customers = conn.execute("SELECT id, name FROM customers ORDER BY name").fetchall()
+    if incoming.lower() == "summary":
+        customers = conn.execute("SELECT sc.id, sc.name FROM shop_customer sc WHERE sc.shop_id = 1 ORDER BY sc.name").fetchall()
         conn.close()
         if customers:
             lines = ["Outstanding balances:"]
@@ -158,21 +123,114 @@ async def webhook(
             resp.message("\n".join(lines))
         else:
             resp.message("No customers yet.")
-
+        return HTMLResponse(str(resp), media_type="text/xml")
     elif incoming.lower() == "menu":
         resp.message(
             "KhataBot Menu:\n"
             "Log credit: Name Amount (e.g. Ramesh 500)\n"
             "SUMMARY: see all balances"
         )
+        conn.close()
+        return HTMLResponse(str(resp), media_type="text/xml")
 
+    intel_failed = False
+    intel_res = None
+    try:
+        from intelligence import engine
+        active_customers_rows = conn.execute("SELECT sc.id, sc.name, c.phone, sc.channel, sc.credit_limit_paise FROM shop_customer sc JOIN customers c ON sc.customer_id = c.id WHERE sc.shop_id = 1").fetchall()
+        active_customers = [dict(r) for r in active_customers_rows]
+        intel_res = engine.process_transaction(incoming, active_customers)
+    except Exception as e:
+        print(f"Intelligence engine error: {e}")
+        intel_failed = True
+
+    name, amount = None, None
+    customer = None
+    items = []
+
+    if intel_failed:
+        parts = incoming.split()
+        if len(parts) == 2:
+            try:
+                name = parts[0].capitalize()
+                amount = float(parts[1])
+                customer = conn.execute("SELECT sc.id, sc.name, c.phone, sc.channel, sc.credit_limit_paise FROM shop_customer sc JOIN customers c ON sc.customer_id = c.id WHERE sc.name = ? AND sc.shop_id = 1", (name,)).fetchone()
+            except ValueError:
+                pass
     else:
-        conn = db.get_db()
+        if "error" in intel_res:
+            pass
+        elif intel_res["status"] == "exact_match" and not intel_res.get("confirmation_required", False):
+            customer = intel_res["customer"]
+            name = customer["name"]
+            amount = intel_res["amount"]
+            items = intel_res.get("items", [])
+        elif intel_res["status"] == "exact_match" and intel_res.get("confirmation_required", True):
+            resp.message(f"Did you mean to log Rs.{intel_res['amount']:.0f} for {intel_res['customer']['name']}? (Confidence: {intel_res['confidence']:.1f}%). Please re-enter exact name.")
+            conn.close()
+            return HTMLResponse(str(resp), media_type="text/xml")
+        elif intel_res["status"] == "ambiguous":
+            candidates = [c['name'] for c in intel_res["candidates"]]
+            resp.message(f"Ambiguous customer name. Did you mean: {', '.join(candidates)}?")
+            conn.close()
+            return HTMLResponse(str(resp), media_type="text/xml")
+        elif intel_res["status"] == "new_customer":
+            resp.message(f"Customer '{intel_res['customer']['name']}' not found. Add them via the dashboard first.")
+            conn.close()
+            return HTMLResponse(str(resp), media_type="text/xml")
+
+    if customer and amount is not None:
+        amount_paise = round(amount * 100)
+        conn.execute(
+            "INSERT INTO transactions (shop_customer_id, amount_paise, type) VALUES (?,?,?)",
+            (customer["id"], amount_paise, "credit")
+        )
+        conn.commit()
+
+        try:
+            notes = "Logged credit via WhatsApp"
+            if items:
+                notes += f" for items: {', '.join(items)}"
+            db.log_activity(merchant_id=1, action_type="Credit Logged", customer_id=customer["id"], amount_paise=amount_paise, channel="WhatsApp", notes=notes)
+        except Exception as e:
+            print(f"Failed to log activity: {e}")
+
+        balance_paise = db.get_balance(customer["id"])
+        balance_rs = balance_paise / 100
+        limit_rs   = customer["credit_limit_paise"] / 100
+
+        reply = f"Logged: {name} owes Rs.{amount:.0f} more. Total: Rs.{balance_rs:.0f}"
+
+        if customer.get("phone"):
+            if balance_paise > customer["credit_limit_paise"]:
+                reply += f"\n⚠️ {name} has crossed the limit of Rs.{limit_rs:.0f}!"
+                try:
+                    messaging.send_message(
+                        customer["phone"], customer["channel"],
+                        messaging.msg_limit_exceeded(name, amount, balance_rs, limit_rs)
+                    )
+                except:
+                    pass
+            else:
+                try:
+                    messaging.send_message(
+                        customer["phone"], customer["channel"],
+                        messaging.msg_credit(name, amount, balance_rs)
+                    )
+                except:
+                    pass
+        conn.close()
+        resp.message(reply)
+        return HTMLResponse(str(resp), media_type="text/xml")
+        
+    if not intel_failed and intel_res and intel_res.get("status") in ["ambiguous", "new_customer", "exact_match"]:
+        pass
+    else:
         conn.execute("INSERT INTO queries (message) VALUES (?)", (incoming,))
         conn.commit()
-        conn.close()
         resp.message("Command not recognised. Type MENU for options.")
-
+        
+    conn.close()
     return HTMLResponse(str(resp), media_type="text/xml")
 
 # ─── Dashboard ───────────────────────────────────────────────────────────────
@@ -196,6 +254,7 @@ DASHBOARD_HTML = """
 </head>
 <body>
 <h2>KhataBot — Jitender and Brothers</h2>
+<a href="/activity" style="display:inline-block; margin-bottom: 20px; background: #3498db; color: white; padding: 10px; text-decoration: none; border-radius: 4px;">View Activity Timeline →</a>
 
 <div class="section">
   <h3>Add Customer</h3>
@@ -287,7 +346,7 @@ async function addCustomer() {
 def dashboard():
     from jinja2 import Template
     conn = db.get_db()
-    rows    = conn.execute("SELECT id, name, phone, channel, credit_limit_paise FROM customers ORDER BY name").fetchall()
+    rows    = conn.execute("SELECT sc.id, sc.name, c.phone, sc.channel, sc.credit_limit_paise FROM shop_customer sc JOIN customers c ON sc.customer_id = c.id WHERE sc.shop_id = 1 ORDER BY sc.name").fetchall()
     queries = conn.execute("SELECT * FROM queries WHERE status = 'open' ORDER BY created_at DESC").fetchall()
     conn.close()
 
@@ -318,12 +377,196 @@ async def reply(query_id: str = Form(...), reply_text: str = Form(...)):
 @app.post("/broadcast")
 async def broadcast(message: str = Form(...)):
     conn = db.get_db()
-    customers = conn.execute("SELECT phone, channel FROM customers").fetchall()
+    customers = conn.execute("SELECT c.phone, sc.channel FROM shop_customer sc JOIN customers c ON sc.customer_id = c.id WHERE sc.shop_id = 1").fetchall()
     conn.close()
     for c in customers:
         messaging.send_message(c["phone"], c["channel"], message)
+    try:
+        db.log_activity(merchant_id=1, action_type="Broadcast Sent", channel="Dashboard", notes=f"Broadcasted message: {message}")
+    except Exception:
+        pass
     from fastapi.responses import RedirectResponse
     return RedirectResponse(url="/dashboard", status_code=303)
+
+
+# ─── Activity Log ────────────────────────────────────────────────────────────
+
+ACTIVITY_HTML = """
+<!DOCTYPE html>
+<html>
+<head><title>Activity Timeline</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<style>
+  body { font-family: Arial, sans-serif; max-width: 900px; margin: 40px auto; padding: 0 20px; }
+  .nav { margin-bottom: 20px; }
+  .stats { display: flex; gap: 20px; margin-bottom: 20px; flex-wrap: wrap; }
+  .stat-box { background: #f5f5f5; padding: 15px; flex: 1; min-width: 150px; border-radius: 4px; text-align: center; }
+  .filters { background: #eef; padding: 15px; margin-bottom: 20px; border-radius: 4px; display: flex; gap: 10px; flex-wrap: wrap; }
+  input, select, button { padding: 8px; flex: 1; min-width: 150px; box-sizing: border-box; }
+  button { background: #25d366; color: white; border: none; cursor: pointer; border-radius: 4px; }
+  .timeline { border-left: 3px solid #ddd; margin-left: 20px; padding-left: 20px; }
+  .entry { margin-bottom: 20px; position: relative; }
+  .entry::before { content: ''; position: absolute; left: -27px; top: 5px; width: 10px; height: 10px; background: #25d366; border-radius: 50%; }
+  .time { font-size: 0.8em; color: #888; }
+  .action { font-weight: bold; }
+  .notes { margin-top: 5px; color: #444; }
+  .section { margin: 30px 0; }
+</style>
+</head>
+<body>
+<div class="nav">
+  <a href="/dashboard" style="text-decoration: none; color: #3498db;">← Back to Dashboard</a>
+</div>
+<h2>Merchant Activity Timeline</h2>
+
+<div class="stats">
+  <div class="stat-box"><h4>Today</h4><p id="stat-today">0</p></div>
+  <div class="stat-box"><h4>This Week</h4><p id="stat-week">0</p></div>
+  <div class="stat-box"><h4>Credits Logged</h4><p id="stat-credits">Rs. 0</p></div>
+  <div class="stat-box"><h4>Payments</h4><p id="stat-payments">Rs. 0</p></div>
+</div>
+
+<div class="filters">
+  <input type="date" id="filter-date" onchange="loadActivities()">
+  <select id="filter-action" onchange="loadActivities()">
+    <option value="">All Actions</option>
+    <option value="Customer Added">Customer Added</option>
+    <option value="Credit Logged">Credit Logged</option>
+    <option value="Payment Received">Payment Received</option>
+    <option value="Broadcast Sent">Broadcast Sent</option>
+    <option value="Manual Entry">Manual Entry</option>
+  </select>
+  <input type="text" id="filter-customer" placeholder="Search Customer..." onkeyup="loadActivities()">
+</div>
+
+<div class="section" style="display:flex; gap:10px;">
+  <input type="text" id="manual-notes" placeholder="Activity description...">
+  <button onclick="addManualActivity()">Add Activity</button>
+</div>
+
+<div class="timeline" id="timeline">
+  <!-- Filled by JS -->
+</div>
+
+<script>
+async function loadActivities() {
+  const date = document.getElementById('filter-date').value;
+  const action = document.getElementById('filter-action').value;
+  const customer = document.getElementById('filter-customer').value;
+  
+  const params = new URLSearchParams();
+  if (date) params.append('date', date);
+  if (action) params.append('action_type', action);
+  if (customer) params.append('customer_search', customer);
+  
+  const res = await fetch('/api/activities?' + params.toString());
+  const data = await res.json();
+  
+  const timeline = document.getElementById('timeline');
+  timeline.innerHTML = '';
+  
+  data.logs.forEach(log => {
+    const div = document.createElement('div');
+    div.className = 'entry';
+    let content = `<div class="time">${log.timestamp} | ${log.channel || 'System'}</div>`;
+    content += `<div class="action">${log.action_type}</div>`;
+    if (log.customer_name) {
+      content += `<div>Customer: <strong>${log.customer_name}</strong></div>`;
+    }
+    if (log.amount_paise) {
+      content += `<div>Amount: Rs. ${log.amount_paise / 100}</div>`;
+    }
+    if (log.notes) {
+      content += `<div class="notes">${log.notes}</div>`;
+    }
+    div.innerHTML = content;
+    timeline.appendChild(div);
+  });
+  
+  document.getElementById('stat-today').innerText = data.stats.today;
+  document.getElementById('stat-week').innerText = data.stats.week;
+  document.getElementById('stat-credits').innerText = 'Rs. ' + (data.stats.credits / 100).toFixed(0);
+  document.getElementById('stat-payments').innerText = 'Rs. ' + (data.stats.payments / 100).toFixed(0);
+}
+
+async function addManualActivity() {
+  const notes = document.getElementById('manual-notes').value;
+  if (!notes) return;
+  
+  await fetch('/api/activities', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ notes: notes })
+  });
+  
+  document.getElementById('manual-notes').value = '';
+  loadActivities();
+}
+
+// Initial load
+loadActivities();
+</script>
+</body>
+</html>
+"""
+
+@app.get("/api/activities")
+def api_get_activities(date: str = None, action_type: str = None, customer_search: str = None):
+    logs = db.get_activity_logs(1, limit=500)
+    
+    filtered_logs = []
+    stats = {"today": 0, "week": 0, "credits": 0, "payments": 0}
+    
+    now = datetime.now()
+    
+    for l in logs:
+        l_dict = dict(l)
+        
+        try:
+            # Handle timestamps with fractional seconds that sqlite might generate occasionally
+            ts = l_dict['timestamp'].split('.')[0]
+            l_date = datetime.strptime(ts, "%Y-%m-%d %H:%M:%S")
+            
+            if l_date.date() == now.date():
+                stats['today'] += 1
+            if (now - l_date).days <= 7:
+                stats['week'] += 1
+        except Exception:
+            pass # fallback if timestamp format varies
+            
+        if l_dict['action_type'] == 'Credit Logged' and l_dict['amount_paise']:
+            stats['credits'] += l_dict['amount_paise']
+        if l_dict['action_type'] == 'Payment Received' and l_dict['amount_paise']:
+            stats['payments'] += l_dict['amount_paise']
+            
+        if date and not l_dict['timestamp'].startswith(date):
+            continue
+        if action_type and l_dict['action_type'] != action_type:
+            continue
+        if customer_search and customer_search.lower() not in (l_dict.get('customer_name') or "").lower():
+            continue
+            
+        filtered_logs.append(l_dict)
+        
+    return {"logs": filtered_logs, "stats": stats}
+
+@app.post("/api/activities")
+def api_post_activity(data: ActivityIn):
+    try:
+        db.log_activity(
+            merchant_id=1, 
+            action_type="Manual Entry", 
+            channel="Manual", 
+            notes=data.notes, 
+            created_by="Dashboard User"
+        )
+    except Exception:
+        pass
+    return {"success": True}
+    
+@app.get("/activity", response_class=HTMLResponse)
+def activity_page():
+    return ACTIVITY_HTML
 
 # ─── Scheduler ───────────────────────────────────────────────────────────────
 
