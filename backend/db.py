@@ -1,7 +1,9 @@
 import sqlite3
+import os
 
 def get_db():
-    conn = sqlite3.connect("khatabot.db")
+    db_path = "/tmp/khatabot.db" if os.environ.get("VERCEL") else "khatabot.db"
+    conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
@@ -104,7 +106,7 @@ def init_db():
             action_type TEXT NOT NULL,
             customer_id INTEGER REFERENCES shop_customer(id) ON DELETE SET NULL,
             amount_paise INTEGER,
-            channel TEXT CHECK(channel IN ('Dashboard', 'WhatsApp', 'Voice', 'Manual')),
+            channel TEXT CHECK(channel IN ('Dashboard', 'WhatsApp', 'Voice', 'Offline')),
             notes TEXT,
             created_by TEXT
         )

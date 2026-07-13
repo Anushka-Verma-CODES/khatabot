@@ -17,3 +17,5 @@ frontend/.next/
 config.py
 
 *.db
+.vercel
+.env*

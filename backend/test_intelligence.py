@@ -1,5 +1,8 @@
 import unittest
-from intelligence import TransactionIntelligenceEngine
+try:
+    from .intelligence import TransactionIntelligenceEngine
+except ImportError:
+    from intelligence import TransactionIntelligenceEngine
 
 class TestTransactionIntelligenceEngine(unittest.TestCase):
     def setUp(self):

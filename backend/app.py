@@ -1,13 +1,17 @@
 import os
 from fastapi import FastAPI, Form, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
 from apscheduler.schedulers.background import BackgroundScheduler
 from dotenv import load_dotenv
 from datetime import datetime
 from pydantic import BaseModel
-import db
-import messaging
+try:
+    from . import db
+    from . import messaging
+except ImportError:
+    import db
+    import messaging
 
 load_dotenv()
 
@@ -37,6 +41,10 @@ class CustomerIn(BaseModel):
     channel: str = "whatsapp"
     credit_limit_rupees: float = 2000.0
     opening_balance_rupees: float = 0.0
+
+@app.get("/")
+def read_root():
+    return RedirectResponse(url="/dashboard")
 
 @app.post("/api/customers", status_code=201)
 def add_customer(data: CustomerIn):
@@ -136,7 +144,10 @@ async def webhook(
     intel_failed = False
     intel_res = None
     try:
-        from intelligence import engine
+        try:
+            from .intelligence import engine
+        except ImportError:
+            from intelligence import engine
         active_customers_rows = conn.execute("SELECT sc.id, sc.name, c.phone, sc.channel, sc.credit_limit_paise FROM shop_customer sc JOIN customers c ON sc.customer_id = c.id WHERE sc.shop_id = 1").fetchall()
         active_customers = [dict(r) for r in active_customers_rows]
         intel_res = engine.process_transaction(incoming, active_customers)
@@ -556,7 +567,7 @@ def api_post_activity(data: ActivityIn):
         db.log_activity(
             merchant_id=1, 
             action_type="Manual Entry", 
-            channel="Manual", 
+            channel="Offline", 
             notes=data.notes, 
             created_by="Dashboard User"
         )
